@@ -105,7 +105,7 @@ $ python -m pr_review_board examples/risky.diff --trace
 Trace:
   intake: 3 files, +31/-3 lines
   supervisor -> security_agent
-  security: 3 finding(s)
+  security: 5 finding(s)
   supervisor -> style_agent
   style: 4 finding(s)
   supervisor -> tests_agent
@@ -118,14 +118,17 @@ Trace:
 
 **Verdict: REQUEST CHANGES**
 
-Reviewed 3 file(s) (+31/-3). Found 5 high, 2 medium and 3 low finding(s).
-Blocking issues: SEC004 in app/api.py, SEC001 in app/db.py, SEC009 in app/db.py.
+Reviewed 3 file(s) (+31/-3). Found 5 high, 2 medium and 3 low finding(s). Blocking issues: SEC004 in app/api.py, SEC001 in app/db.py, SEC009 in app/db.py.
+
+- Files: 3 (source 3, tests 0)
+- Lines: +31 / -3
+- Findings: 5 high, 2 medium, 3 low
 
 | Severity | Rule | Location | Note |
 | --- | --- | --- | --- |
 | high | SEC004 | `app/api.py:5` | eval/exec on untrusted input |
-| high | SEC001 | `app/db.py:7` | Hardcoded credential in code |
-| high | SEC009 | `app/db.py:14` | SQL query built with an f-string |
+| high | SEC001 | `app/db.py:6` | Hardcoded credential in code |
+| high | SEC009 | `app/db.py:15` | SQL query built with an f-string |
 | high | SEC006 | `app/db.py:21` | os.system call |
 | high | SEC005 | `app/db.py:22` | Shell command with shell=True |
 | medium | TST001 | `app/db.py` | Source code changed in 3 file(s) with no test file in the same change |
