@@ -1,5 +1,5 @@
-import sys
+"""Allow `python -m pr_review_board`."""
 
 from .cli import main
 
-sys.exit(main())
+raise SystemExit(main())
