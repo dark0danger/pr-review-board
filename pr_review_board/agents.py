@@ -1,84 +1,267 @@
-"""Specialist agents. Each one reads the shared state and returns findings.
+"""agents.py - the board: one supervisor and four specialist agents.
 
-They are rule based, so the board works offline with no API key.
-An optional LLM can polish the final summary (see llm.py).
+Every agent is a plain function. It receives the shared state and returns a
+dict with only the keys it wants to update, which is the shape LangGraph
+expects from a node.
 """
-import re
-from typing import List
+from __future__ import annotations
 
-from .state import Finding, ReviewState
+import json
 
-SECRET_PATTERNS = [
-    (re.compile(r"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*['\"][^'\"]{6,}['\"]"),
-     "Possible hardcoded secret"),
-    (re.compile(r"AKIA[0-9A-Z]{16}"), "Looks like an AWS access key"),
-    (re.compile(r"-----BEGIN (RSA |EC )?PRIVATE KEY-----"), "Private key committed"),
-]
-DANGEROUS = [
-    (re.compile(r"\beval\s*\("), "eval() runs arbitrary code"),
-    (re.compile(r"\bexec\s*\("), "exec() runs arbitrary code"),
-    (re.compile(r"shell\s*=\s*True"), "subprocess with shell=True risks command injection"),
-    (re.compile(r"pickle\.loads?\("), "pickle on untrusted data is unsafe"),
-    (re.compile(r"(?i)execute\(\s*f?['\"].*(%s|\{).*['\"]"), "SQL built from strings, use parameters"),
-]
+from .checks import (
+    SECURITY_RULES,
+    STYLE_RULES,
+    TEST_RULES,
+    count_by_severity,
+    scan_files,
+    sort_findings,
+)
+from .config import get_llm
+from .diff_parser import diff_stats, parse_diff
+
+DECISIONS = ("APPROVE", "COMMENT", "REQUEST CHANGES")
 
 
-def security_agent(state: ReviewState) -> List[Finding]:
-    out = []
-    for f in state.files:
-        for no, text in f.added:
-            for pat, msg in SECRET_PATTERNS:
-                if pat.search(text):
-                    out.append(Finding("security", "high", f.path, no, msg))
-            for pat, msg in DANGEROUS:
-                if pat.search(text):
-                    out.append(Finding("security", "high", f.path, no, msg))
-    return out
+def _with_trace(state: dict, message: str) -> list[str]:
+    """Append one line to the run trace without mutating the old list."""
+    return list(state.get("trace", [])) + [message]
 
 
-def style_agent(state: ReviewState) -> List[Finding]:
-    out = []
-    for f in state.files:
-        for no, text in f.added:
-            if len(text) > 100:
-                out.append(Finding("style", "low", f.path, no, f"Line is {len(text)} chars, keep under 100"))
-            if text != text.rstrip():
-                out.append(Finding("style", "low", f.path, no, "Trailing whitespace"))
-            if re.search(r"\b(TODO|FIXME|XXX)\b", text):
-                out.append(Finding("style", "low", f.path, no, "Unresolved TODO/FIXME"))
-            if re.search(r"^\s*print\(", text) and f.path.endswith(".py") and "test" not in f.path:
-                out.append(Finding("style", "medium", f.path, no, "Debug print left in code"))
-    return out
+# ---------------------------------------------------------------------------
+# INTAKE: read the diff once, so every specialist works from the same data
+# ---------------------------------------------------------------------------
+def intake_agent(state):
+    """Parse the raw diff into files and stats."""
+    try:
+        files = parse_diff(state.get("diff", ""))
+    except Exception as error:  # pragma: no cover - parser is defensive
+        return {"error": f"Intake failed: {error}", "trace": _with_trace(state, "intake failed")}
+
+    if not files:
+        return {
+            "files": [],
+            "stats": diff_stats([]),
+            "error": "No files found in the diff. Pass a unified diff (git diff / git show).",
+            "trace": _with_trace(state, "intake: empty diff"),
+        }
+
+    stats = diff_stats(files)
+    return {
+        "files": files,
+        "stats": stats,
+        "trace": _with_trace(
+            state,
+            f"intake: {stats['files_changed']} files, "
+            f"+{stats['additions']}/-{stats['deletions']} lines",
+        ),
+    }
 
 
-def tests_agent(state: ReviewState) -> List[Finding]:
-    out = []
-    code = [f for f in state.files if f.path.endswith(".py") and "test" not in f.path.lower()
-            and f.path != "conftest.py"]
-    tests = [f for f in state.files if "test" in f.path.lower()]
-    new_defs = sum(1 for f in code for _, t in f.added if re.match(r"\s*def [a-zA-Z]", t))
-    if code and not tests:
-        out.append(Finding("tests", "medium", code[0].path, code[0].added[0][0] if code[0].added else 0,
-                           f"{len(code)} code file(s) changed and no test file touched"))
-    elif new_defs >= 5 and sum(len(t.added) for t in tests) < new_defs:
-        out.append(Finding("tests", "low", tests[0].path, 0,
-                           f"{new_defs} new functions but few new test lines"))
-    return out
+# ---------------------------------------------------------------------------
+# SPECIALIST 1: Security
+# ---------------------------------------------------------------------------
+def security_agent(state):
+    """Secrets, injection, unsafe shell and deserialization."""
+    findings = scan_files(state.get("files", []), SECURITY_RULES, agent="security")
+    return {
+        "security_findings": findings,
+        "trace": _with_trace(state, f"security: {len(findings)} finding(s)"),
+    }
 
 
-def summary_agent(state: ReviewState) -> str:
-    high = [f for f in state.findings if f.severity == "high"]
-    med = [f for f in state.findings if f.severity == "medium"]
-    low = [f for f in state.findings if f.severity == "low"]
-    if high:
-        verdict = "REQUEST CHANGES"
-    elif med:
-        verdict = "COMMENT"
+# ---------------------------------------------------------------------------
+# SPECIALIST 2: Style
+# ---------------------------------------------------------------------------
+def style_agent(state):
+    """Readability, leftovers and Python footguns."""
+    findings = scan_files(state.get("files", []), STYLE_RULES, agent="style")
+    return {
+        "style_findings": findings,
+        "trace": _with_trace(state, f"style: {len(findings)} finding(s)"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# SPECIALIST 3: Tests
+# ---------------------------------------------------------------------------
+def tests_agent(state):
+    """Does this change come with tests, and are those tests real?"""
+    files = state.get("files", [])
+    findings = scan_files(files, TEST_RULES, agent="tests")
+
+    source_files = [f.path for f in files if f.is_source and not f.is_deleted]
+    test_files = [f.path for f in files if f.is_test and not f.is_deleted]
+
+    if source_files and not test_files:
+        findings.append({
+            "agent": "tests",
+            "rule": "TST001",
+            "severity": "medium",
+            "file": source_files[0],
+            "line": 0,
+            "message": (
+                f"Source code changed in {len(source_files)} file(s) with no test "
+                "file in the same change"
+            ),
+        })
+        note = f"{len(source_files)} source file(s), no tests"
+    elif test_files:
+        note = f"{len(test_files)} test file(s) included"
     else:
-        verdict = "APPROVE"
-    lines = [f"Verdict: {verdict}",
-             f"Files: {len(state.files)} | high: {len(high)} medium: {len(med)} low: {len(low)}"]
-    for f in sorted(state.findings, key=lambda x: {"high": 0, "medium": 1, "low": 2}[x.severity]):
-        lines.append(f"- [{f.severity}] ({f.agent}) {f.file}:{f.line} {f.message}")
-    state.verdict = verdict
+        note = "no source files in this change"
+
+    findings = sort_findings(findings)
+    return {
+        "test_findings": findings,
+        "trace": _with_trace(state, f"tests: {note}, {len(findings)} finding(s)"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# SPECIALIST 4: Summary - the synthesis step
+# ---------------------------------------------------------------------------
+def decide(all_findings: list[dict]) -> str:
+    """The board's rule: one high finding blocks the change."""
+    severities = {f["severity"] for f in all_findings}
+    if "high" in severities:
+        return "REQUEST CHANGES"
+    if "medium" in severities:
+        return "COMMENT"
+    return "APPROVE"
+
+
+def all_findings(state: dict) -> list[dict]:
+    """Every finding from every specialist, worst first."""
+    findings: list[dict] = []
+    for key in ("security_findings", "style_findings", "test_findings"):
+        findings.extend(state.get(key, []))
+    return sort_findings(findings)
+
+
+def _deterministic_summary(state: dict, findings: list[dict], decision: str) -> str:
+    stats = state.get("stats", {})
+    counts = count_by_severity(findings)
+    head = (
+        f"Reviewed {stats.get('files_changed', 0)} file(s) "
+        f"(+{stats.get('additions', 0)}/-{stats.get('deletions', 0)}). "
+        f"Found {counts['high']} high, {counts['medium']} medium and "
+        f"{counts['low']} low finding(s)."
+    )
+    if decision == "APPROVE":
+        return head + " Nothing blocks this change."
+    if decision == "COMMENT":
+        return head + " Nothing blocking, but the notes below are worth a pass before merge."
+    worst = [f for f in findings if f["severity"] == "high"]
+    names = ", ".join(f"{f['rule']} in {f['file']}" for f in worst[:3])
+    return head + f" Blocking issues: {names}."
+
+
+def summary_agent(state):
+    """Write the paragraph and the verdict."""
+    findings = all_findings(state)
+    decision = decide(findings)
+    summary = _deterministic_summary(state, findings, decision)
+
+    llm = get_llm()
+    if llm is not None:
+        try:
+            prompt = (
+                "Rewrite this code review summary in two short sentences for a pull "
+                "request. Keep every number and every rule id exactly as given. "
+                "Do not invent findings.\n\n" + summary
+            )
+            summary = llm.invoke(prompt).content.strip() or summary
+        except Exception:
+            pass  # the deterministic summary is always good enough
+
+    return {
+        "summary": summary,
+        "decision": decision,
+        "trace": _with_trace(state, f"summary: {decision}"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# SUPERVISOR: reads the shared state and picks the next specialist
+# ---------------------------------------------------------------------------
+WORK_ORDER = ("security_agent", "style_agent", "tests_agent", "summary_agent")
+
+
+def supervisor_agent(state):
+    """Decide who runs next, or stop.
+
+    The supervisor never does the work itself. It looks at which reports are
+    already in the shared state and sends the diff to the next specialist.
+    """
+    if state.get("error"):
+        next_agent = "FINISH"
+    elif "security_findings" not in state:
+        next_agent = "security_agent"
+    elif "style_findings" not in state:
+        next_agent = "style_agent"
+    elif "test_findings" not in state:
+        next_agent = "tests_agent"
+    elif not state.get("decision"):
+        next_agent = "summary_agent"
+    else:
+        next_agent = "FINISH"
+
+    return {
+        "next_agent": next_agent,
+        "trace": _with_trace(state, f"supervisor -> {next_agent}"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Rendering helpers (the CLI and the Streamlit app share them)
+# ---------------------------------------------------------------------------
+def render_report(state: dict) -> str:
+    """The review as Markdown."""
+    stats = state.get("stats", {})
+    findings = all_findings(state)
+    counts = count_by_severity(findings)
+    lines = [
+        "# PR Review Board",
+        "",
+        f"**Verdict: {state.get('decision', 'UNKNOWN')}**",
+        "",
+        state.get("summary", ""),
+        "",
+        f"- Files: {stats.get('files_changed', 0)} "
+        f"(source {stats.get('source_files', 0)}, tests {stats.get('test_files', 0)})",
+        f"- Lines: +{stats.get('additions', 0)} / -{stats.get('deletions', 0)}",
+        f"- Findings: {counts['high']} high, {counts['medium']} medium, {counts['low']} low",
+        "",
+    ]
+    if not findings:
+        lines.append("No findings. Nice change.")
+        return "\n".join(lines)
+
+    lines.append("| Severity | Rule | Location | Note |")
+    lines.append("| --- | --- | --- | --- |")
+    for finding in findings:
+        location = finding["file"]
+        if finding["line"]:
+            location += f":{finding['line']}"
+        lines.append(
+            f"| {finding['severity']} | {finding['rule']} | `{location}` | {finding['message']} |"
+        )
     return "\n".join(lines)
+
+
+def report_payload(state: dict) -> dict:
+    """The review as plain JSON-serialisable data."""
+    return {
+        "decision": state.get("decision"),
+        "summary": state.get("summary", ""),
+        "stats": state.get("stats", {}),
+        "counts": count_by_severity(all_findings(state)),
+        "findings": all_findings(state),
+        "trace": state.get("trace", []),
+        "error": state.get("error"),
+    }
+
+
+def dumps_payload(state: dict) -> str:
+    """JSON text for the CLI."""
+    return json.dumps(report_payload(state), indent=2)
