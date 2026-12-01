@@ -1,4 +1,6 @@
-"""PR Review Board: a supervisor plus specialist agents that review a git diff."""
-from .workflow import review_diff
+"""PR Review Board - a LangGraph supervisor that reviews a git diff with specialist agents."""
 
-__all__ = ["review_diff"]
+from .workflow import build_workflow, route_from_supervisor, ReviewState
+
+__all__ = ["build_workflow", "route_from_supervisor", "ReviewState"]
+__version__ = "2.0.0"
